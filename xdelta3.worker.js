@@ -1,7 +1,7 @@
 import createXdelta3Module from './xdelta3.js';
 
-const bufferSize = 4 * 1024 * 1024; // 4MB buffer
-const cacheSize = 32;               // 32 slots LRU cache
+const bufferSize = 1024 * 1024;
+const cacheSize = 4;
 
 let mod = undefined;
 const state = {
@@ -38,11 +38,26 @@ function readFile(file, buffer, offset, size) {
   return read;
 }
 
+const outputParts = [];
+const staging = new Uint8Array(1024 * 1024);
+let used = 0;
+
 function outputFile(buffer, size) {
-  // Copy bytes out of WebAssembly heap into transferable Uint8Array
-  const chunk = new Uint8Array(mod.HEAP8.buffer, buffer, size);
-  const copy = new Uint8Array(chunk);
-  postMessage({ type: 'chunk', bytes: copy }, [copy.buffer]);
+  const bytes = new Uint8Array(mod.HEAP8.buffer, buffer, size);
+  let pos = 0;
+  while (pos < size) {
+    const n = Math.min(size - pos, staging.length - used);
+    staging.set(bytes.subarray(pos, pos + n), used);
+    pos += n;
+    used += n;
+    if (used === staging.length) {
+      const part = new Blob([staging]);
+      // Let the browser finish backing this Blob before producing another MiB.
+      reader.readAsArrayBuffer(part.slice(0, 1));
+      outputParts.push(part);
+      used = 0;
+    }
+  }
 }
 
 function reportError(buffer) {
@@ -76,11 +91,15 @@ onmessage = async function (event) {
     if (result !== 0) {
       postMessage({ type: 'done', error: true, errorCode: result, errorMessage: state.errorMessage || 'Código de erro xdelta: ' + result });
     } else {
-      postMessage({ type: 'done', error: false });
+      if (used) outputParts.push(new Blob([staging.subarray(0, used)]));
+      const blob = new Blob(outputParts, { type: 'application/octet-stream' });
+      postMessage({ type: 'done', error: false, blob });
     }
   } catch (err) {
     postMessage({ type: 'done', error: true, errorMessage: err.message || String(err) });
   } finally {
     mod = undefined;
+    outputParts.length = 0;
+    used = 0;
   }
 };

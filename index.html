@@ -8,7 +8,8 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Bebas+Neue&display=swap"
     rel="stylesheet">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="zip-2.7.57.min.js"></script>
+  <script src="sparse-patch.js"></script>
   <script src="StreamSaver.js"></script>
   <style>
     :root {
@@ -1480,7 +1481,7 @@
     // ═══════════════════════════════════════════════
     const state = {
       applyISO: null,   // { file, name, size }
-      applyPatch: null, // { buffer, name, size }
+      applyPatch: null, // { file, name, size }
       createOrig: null, // { file, name, size }
       createMod: null,  // { file, name, size }
     };
@@ -1693,22 +1694,6 @@
       log.innerHTML = `<span class="log-entry ${type ? 'log-' + type : ''}">${msg}</span>`;
     }
 
-    async function readBlobAsUint8Array(blob) {
-      try {
-        return new Uint8Array(await blob.arrayBuffer());
-      } catch (e) {
-        console.warn("arrayBuffer() via FileReader falhou, lendo em chunks...", e);
-        const size = blob.size;
-        const buffer = new Uint8Array(size);
-        const CHUNK = 10 * 1024 * 1024; // 10MB
-        for (let offset = 0; offset < size; offset += CHUNK) {
-          const slice = blob.slice(offset, offset + CHUNK);
-          buffer.set(new Uint8Array(await slice.arrayBuffer()), offset);
-        }
-        return buffer;
-      }
-    }
-
     // ═══════════════════════════════════════════════
     //  FILE LOADING
     // ═══════════════════════════════════════════════
@@ -1723,7 +1708,7 @@
         const isXDelta = isXDeltaName || (magic[0] === 0xD6 && magic[1] === 0xC3 && magic[2] === 0xC4);
 
         if (isXDelta) {
-          state[key] = { file: file, buffer: null, name: file.name, size: file.size, isXDelta: true };
+          state[key] = { file: file, name: file.name, size: file.size, isXDelta: true };
           updateDropZone(key, file);
           const meta = {
             game: file.name.replace(/\.(xdelta|vcdiff)$/i, '').replace(/_/g, ' '),
@@ -1738,20 +1723,13 @@
           checkButtons();
           resetResult('apply');
         } else {
-          // O patch .gpatch/.dubpatch é carregado inteiro (é pequeno)
-          const reader = new FileReader();
-          reader.onload = async e => {
-            const buffer = e.target.result;
-            state[key] = { file: file, buffer: buffer, name: file.name, size: file.size, isXDelta: false };
-            updateDropZone(key, file);
-
-            const meta = await extractPatchMeta(buffer);
-            showPatchInfo(meta);
-
-            checkButtons();
-            resetResult('apply');
-          };
-          reader.readAsArrayBuffer(file);
+          state[key] = { file, name: file.name, size: file.size };
+          updateDropZone(key, file);
+          const meta = await extractPatchMeta(file);
+          if (state[key]?.file !== file) return;
+          showPatchInfo(meta);
+          checkButtons();
+          resetResult('apply');
         }
       } else {
         // ISOs mantêm referência como File (sem ir pra RAM)
@@ -1870,7 +1848,7 @@
 
         // 2. StreamSaver.js (Bypassa o limite de 2GB de Blob no Chrome Android via Service Worker)
         const ss = window.streamSaver || (typeof streamSaver !== 'undefined' ? streamSaver : null);
-        const canStreamSafely = ss && !ss.isBlobFallback && (ss.supportsTransferable || blob.size <= 512 * 1024 * 1024);
+        const canStreamSafely = ss && !ss.isBlobFallback && ss.supportsTransferable;
         if (canStreamSafely) {
           let writer = null;
           let startTimer = null;
@@ -1991,18 +1969,26 @@
       document.getElementById(mode + 'Progress').classList.remove('visible');
     }
 
-    async function extractPatchMeta(bufferOrFile) {
+    async function openPatchZip(file) {
+      const reader = new zip.ZipReader(new zip.BlobReader(file), { useWebWorkers: false });
       try {
-        let buffer;
-        if (bufferOrFile instanceof File || bufferOrFile instanceof Blob) {
-          buffer = await bufferOrFile.slice(0, 65536).arrayBuffer();
-        } else {
-          buffer = bufferOrFile;
-        }
-        const magic = new Uint8Array(buffer, 0, 4);
+        const entries = new Map((await reader.getEntries()).map(entry => [entry.filename, entry]));
+        const metadata = entries.get('metadata.json');
+        if (!metadata) throw new Error('metadata.json ausente no patch ZIP.');
+        const meta = JSON.parse(await metadata.getData(new zip.TextWriter()));
+        return { reader, entries, meta };
+      } catch (err) {
+        await reader.close();
+        throw err;
+      }
+    }
+
+    async function extractPatchMeta(file) {
+      try {
+        const magic = new Uint8Array(await file.slice(0, 4).arrayBuffer());
         if (magic[0] === 0xD6 && magic[1] === 0xC3 && magic[2] === 0xC4) {
           return {
-            game: (bufferOrFile.name || 'Jogo').replace(/\.(xdelta|vcdiff)$/i, '').replace(/_/g, ' '),
+            game: (file.name || 'Jogo').replace(/\.(xdelta|vcdiff)$/i, '').replace(/_/g, ' '),
             patchName: 'Patch xdelta3 (VCDIFF)',
             author: 'Criador do mod',
             language: '-',
@@ -2013,15 +1999,11 @@
         }
         const isGPBin = (magic[0] === 0x47 && magic[1] === 0x50 && magic[2] === 0x03);
         if (isGPBin) {
-          const view = new DataView(buffer);
-          const metaLen = view.getUint32(4, true);
-          const metaJson = new TextDecoder().decode(new Uint8Array(buffer, 8, metaLen));
-          return JSON.parse(metaJson);
-        } else {
-          const zip = await JSZip.loadAsync(buffer);
-          const metaStr = await zip.file('metadata.json').async('string');
-          return JSON.parse(metaStr);
+          return (await readGPHeader(file)).meta;
         }
+        const archive = await openPatchZip(file);
+        await archive.reader.close();
+        return archive.meta;
       } catch (e) {
         console.warn('Falha ao extrair metadados:', e);
         return null;
@@ -2088,8 +2070,6 @@
     // ═══════════════════════════════════════════════
     //  PRELOADED PATCH (via URL ?patch=...)
     // ═══════════════════════════════════════════════
-    let preloadedPatchBuffer = null;
-    let preloadedPatchMeta = null;
 
     async function checkURLPatch() {
       const params = new URLSearchParams(location.search);
@@ -2106,14 +2086,13 @@
         document.getElementById('applyPatchStep').style.display = 'none';
 
         const res = await fetch(patchURL);
-        const buf = await res.arrayBuffer();
+        if (!res.ok) throw new Error("Falha ao baixar o patch.");
+        const file = await res.blob();
 
-        const meta = await extractPatchMeta(buf);
+        const meta = await extractPatchMeta(file);
         if (!meta) throw new Error("Metadados inválidos");
 
-        preloadedPatchBuffer = buf;
-        preloadedPatchMeta = meta;
-        state.applyPatch = { buffer: buf, name: meta.patchName + '.gpatch', size: buf.byteLength };
+        state.applyPatch = { file, name: meta.patchName + '.gpatch', size: file.size };
 
         pbLabel.textContent = "Patch pré-carregado";
         const label = `${meta.game || 'PS2 Game'} — ${meta.patchName || 'Dublagem'}`;
@@ -2138,7 +2117,7 @@
       pbName.innerHTML = `
         <div style="display:flex; flex-wrap: wrap; gap: 8px; justify-content:space-between; align-items:center; width:100%; margin-top: 4px;">
           <span>${p.name}</span>
-          <button onclick="loadPreset('${p.url}', '${p.name}')" style="background:var(--cyan); color:#000; border:none; padding:6px 12px; border-radius:6px; font-family:'Space Mono',monospace; font-size:11px; font-weight:bold; cursor:pointer; box-shadow:0 0 10px rgba(0, 212, 255, 0.4);">⬇️ Baixar Patch para Memória</button>
+          <button onclick="loadPreset('${p.url}', '${p.name}')" style="background:var(--cyan); color:#000; border:none; padding:6px 12px; border-radius:6px; font-family:'Space Mono',monospace; font-size:11px; font-weight:bold; cursor:pointer; box-shadow:0 0 10px rgba(0, 212, 255, 0.4);">⬇️ Baixar patch</button>
         </div>
       `;
 
@@ -2166,14 +2145,13 @@
         pbName.innerHTML = `<span>${name}</span> <span style="color:var(--cyan); font-size:10px; margin-left:10px; animation: pulse-border 1s infinite;">Aguarde...</span>`;
 
         const res = await fetch(url);
-        const buf = await res.arrayBuffer();
+        if (!res.ok) throw new Error("Falha ao baixar o patch.");
+        const file = await res.blob();
 
-        const meta = await extractPatchMeta(buf);
+        const meta = await extractPatchMeta(file);
         if (!meta) throw new Error("Metadados inválidos");
 
-        preloadedPatchBuffer = buf;
-        preloadedPatchMeta = meta;
-        state.applyPatch = { buffer: buf, name: meta.patchName + '.gpatch', size: buf.byteLength };
+        state.applyPatch = { file, name: meta.patchName + '.gpatch', size: file.size };
 
         pbLabel.textContent = "Patch pré-carregado";
         pbName.textContent = `${meta.game || name} — ${meta.patchName || 'Dublagem'}`;
@@ -2187,8 +2165,6 @@
     }
 
     function clearPreload() {
-      preloadedPatchBuffer = null;
-      preloadedPatchMeta = null;
       state.applyPatch = null;
       document.getElementById('preloadBanner').classList.remove('visible');
       document.getElementById('applyPatchStep').style.display = '';
@@ -2320,20 +2296,11 @@
       const origFile = state.applyISO.file;
       const patchObj = state.applyPatch;
       const patchFile = patchObj.file;
-      let patchBuf = patchObj.buffer;
       const resultEl = document.getElementById('applyResult');
 
       try {
-        let isXDelta = !!patchObj.isXDelta;
-        let magic = null;
-        if (patchBuf && patchBuf.byteLength >= 4) {
-          magic = new Uint8Array(patchBuf, 0, 4);
-          if (magic[0] === 0xD6 && magic[1] === 0xC3 && magic[2] === 0xC4) isXDelta = true;
-        } else if (patchFile) {
-          const mSlice = await patchFile.slice(0, 4).arrayBuffer();
-          magic = new Uint8Array(mSlice);
-          if (magic[0] === 0xD6 && magic[1] === 0xC3 && magic[2] === 0xC4) isXDelta = true;
-        }
+        const magic = new Uint8Array(await patchFile.slice(0, 4).arrayBuffer());
+        const isXDelta = patchObj.isXDelta || (magic[0] === 0xD6 && magic[1] === 0xC3 && magic[2] === 0xC4);
 
         if (isXDelta) {
           await log('Patch xdelta3 (VCDIFF) detectado...', 5);
@@ -2348,10 +2315,8 @@
           }
 
           await log('Iniciando decodificação em segundo plano...', 12);
-          const actualPatch = patchFile || new Blob([patchBuf]);
-          const outputChunks = [];
 
-          await new Promise((resolve, reject) => {
+          const blob = await new Promise((resolve, reject) => {
             let worker;
             try {
               worker = new Worker('xdelta3.worker.js', { type: 'module' });
@@ -2368,14 +2333,12 @@
                 const pct = 12 + Math.round(data.pct * 0.82); // 12% a 94%
                 setProgress('applyFill', 'applyPct', 'applyLog', pct,
                   `Decodificando xdelta3: ${fmtSize(data.current)} / ${fmtSize(data.total)} (${data.pct}%)...`);
-              } else if (data.type === 'chunk') {
-                outputChunks.push(data.bytes);
               } else if (data.type === 'done') {
                 worker.terminate();
                 if (data.error) {
                   reject(new Error(data.errorMessage || 'Erro desconhecido ao aplicar xdelta3'));
                 } else {
-                  resolve();
+                  resolve(data.blob);
                 }
               }
             };
@@ -2388,7 +2351,7 @@
             const postData = {
               command: 'start',
               sourceFile: origFile,
-              patchFile: actualPatch,
+              patchFile,
               disableChecksum: false,
               wasmBinary: wasmBinary
             };
@@ -2403,7 +2366,6 @@
           await log('Montando ISO final...', 96);
           await sleep(50);
 
-          const blob = new Blob(outputChunks, { type: 'application/octet-stream' });
           const origName = state.applyISO.name.replace(/\.(iso|bin|img)$/i, '');
           const dlName = `${origName}_patched.iso`;
           currentDownloadBlob = blob;
@@ -2435,21 +2397,13 @@
           return;
         }
 
-        if (!patchBuf && patchFile) {
-          patchBuf = await patchFile.arrayBuffer();
-        }
-        if (!magic) {
-          magic = new Uint8Array(patchBuf, 0, 4);
-        }
         const isGPBin = (magic[0] === 0x47 && magic[1] === 0x50 && magic[2] === 0x03);
 
         if (isGPBin) {
           const compressionFlag = magic[3]; // 0x00 = raw, 0x01 = deflate
           await log(`Patch GPatch ${compressionFlag ? '(Comprimido)' : '(Sparse Delta)'} detectado...`, 5);
-          const view = new DataView(patchBuf);
-          const metaLen = view.getUint32(4, true);
-          const metaJson = new TextDecoder().decode(new Uint8Array(patchBuf, 8, metaLen));
-          const meta = JSON.parse(metaJson);
+          const header = await readGPHeader(patchFile);
+          const meta = header.meta;
 
           await log('Verificando integridade da ISO...', 8);
           try {
@@ -2461,162 +2415,11 @@
             await log('Aviso: hash não pôde ser verificado...', 10, 'warn');
           }
 
-          let dataU8, dataDv;
-          let dataOffset = 0;
-
-          if (compressionFlag === 0x01) {
-            const rawSize = view.getUint32(8 + metaLen, true);
-            const compressedPayload = new Uint8Array(patchBuf, 8 + metaLen + 4);
-
-            await log(`Descomprimindo ${fmtSize(compressedPayload.length)} → ${fmtSize(rawSize)}...`, 12);
-
-            const ds = new DecompressionStream('deflate');
-            const writer = ds.writable.getWriter();
-            const reader = ds.readable.getReader();
-            const decompChunks = [];
-
-            const DECOMP_CHUNK = 4 * 1024 * 1024;
-            const writeP = (async () => {
-              for (let i = 0; i < compressedPayload.length; i += DECOMP_CHUNK) {
-                const chunk = compressedPayload.subarray(i, Math.min(i + DECOMP_CHUNK, compressedPayload.length));
-                await writer.write(chunk);
-                setProgress('applyFill', 'applyPct', 'applyLog',
-                  12 + (i / compressedPayload.length) * 15,
-                  `Descomprimindo: ${fmtSize(i)}/${fmtSize(compressedPayload.length)}...`);
-              }
-              await writer.close();
-            })();
-
-            const readP = (async () => {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                decompChunks.push(value);
-              }
-            })();
-
-            await Promise.all([writeP, readP]);
-
-            let totalLen = 0;
-            for (const c of decompChunks) totalLen += c.length;
-            dataU8 = new Uint8Array(totalLen);
-            let dOff = 0;
-            for (const c of decompChunks) {
-              dataU8.set(c, dOff);
-              dOff += c.length;
-            }
-            decompChunks.length = 0;
-            patchBuf = null;
-            if (state.applyPatch) state.applyPatch.buffer = null;
-            preloadedPatchBuffer = null;
-
-            dataDv = new DataView(dataU8.buffer);
-            dataOffset = 0;
-
-            await log('Descompressão concluída!', 28);
-          } else {
-            dataU8 = new Uint8Array(patchBuf, 8 + metaLen);
-            dataDv = new DataView(dataU8.buffer, dataU8.byteOffset, dataU8.byteLength);
-            dataOffset = 0;
-          }
-
-          const numSectors = dataDv.getUint32(dataOffset, true);
-          dataOffset += 4;
-          const SECTOR = 2048;
-
-          await log(`${numSectors} setores com deltas para aplicar...`, 30);
-
-          const sectorPatches = new Map();
-          for (let i = 0; i < numSectors; i++) {
-            const sectorIdx = dataDv.getUint32(dataOffset, true);
-            dataOffset += 4;
-            const numRuns = dataDv.getUint16(dataOffset, true);
-            dataOffset += 2;
-            const runs = [];
-            for (let r = 0; r < numRuns; r++) {
-              const rOff = dataDv.getUint16(dataOffset, true); dataOffset += 2;
-              const rLen = dataDv.getUint16(dataOffset, true); dataOffset += 2;
-              runs.push({ o: rOff, d: dataU8.subarray(dataOffset, dataOffset + rLen) });
-              dataOffset += rLen;
-            }
-            sectorPatches.set(sectorIdx, runs);
-            if (i % 5000 === 0 && i > 0) {
-              setProgress('applyFill', 'applyPct', 'applyLog', 30 + (i / numSectors) * 15, `Lendo patch: ${i}/${numSectors}...`);
-              await sleep(0);
-            }
-          }
-
-          await log('Montando ISO final...', 48);
-          const origSectors = Math.ceil(origFile.size / SECTOR);
-          let maxSector = origSectors;
-          for (const idx of sectorPatches.keys()) {
-            if (idx + 1 > maxSector) maxSector = idx + 1;
-          }
-          const blobParts = [];
-          let sliceStart = null;
-          let pendingModified = [];
-
-          const flushModified = () => {
-            if (pendingModified.length === 0) return;
-            if (pendingModified.length === 1) {
-              blobParts.push(pendingModified[0]);
-            } else {
-              let totalBytes = 0;
-              for (let i = 0; i < pendingModified.length; i++) totalBytes += pendingModified[i].length;
-              const CHUNK_LIMIT = 4 * 1024 * 1024; // agrupa setores modificados em blocos de 4MB
-              let chunk = new Uint8Array(Math.min(totalBytes, CHUNK_LIMIT));
-              let chunkOff = 0;
-              for (let i = 0; i < pendingModified.length; i++) {
-                const part = pendingModified[i];
-                if (chunkOff + part.length > chunk.length) {
-                  blobParts.push(chunk.subarray(0, chunkOff));
-                  totalBytes -= chunkOff;
-                  chunk = new Uint8Array(Math.min(totalBytes, CHUNK_LIMIT));
-                  chunkOff = 0;
-                }
-                chunk.set(part, chunkOff);
-                chunkOff += part.length;
-              }
-              if (chunkOff > 0) {
-                blobParts.push(chunk.subarray(0, chunkOff));
-              }
-            }
-            pendingModified = [];
-          };
-
-          for (let lba = 0; lba < maxSector; lba++) {
-            if (sectorPatches.has(lba)) {
-              if (sliceStart !== null) {
-                blobParts.push(origFile.slice(sliceStart * SECTOR, lba * SECTOR));
-                sliceStart = null;
-              }
-              const patched = new Uint8Array(SECTOR);
-              if (lba * SECTOR < origFile.size) {
-                const orig = new Uint8Array(await origFile.slice(lba * SECTOR, Math.min((lba + 1) * SECTOR, origFile.size)).arrayBuffer());
-                patched.set(orig);
-              }
-              for (const run of sectorPatches.get(lba)) {
-                patched.set(run.d, run.o);
-              }
-              pendingModified.push(patched);
-            } else {
-              flushModified();
-              if (sliceStart === null) sliceStart = lba;
-            }
-            if (lba % 50000 === 0 && lba > 0) {
-              setProgress('applyFill', 'applyPct', 'applyLog', 48 + (lba / maxSector) * 42, `Montando setor ${lba}/${maxSector}...`);
-              await sleep(0);
-            }
-          }
-          flushModified();
-          if (sliceStart !== null) {
-            blobParts.push(origFile.slice(sliceStart * SECTOR, origFile.size));
-          }
-
-          await log('Criando download...', 95);
-          await sleep(60);
-
-          const blob = new Blob(blobParts, { type: 'application/octet-stream' });
+          await log('Aplicando deltas em blocos...', 12);
+          const { blob, numSectors } = await applySparsePatch(origFile, header, (done, total) => {
+            setProgress('applyFill', 'applyPct', 'applyLog', 12 + 82 * done / total,
+              'Aplicando setores: ' + done + '/' + total + '...');
+          });
           const origName = state.applyISO.name.replace(/\.(iso|bin|img)$/i, '');
           const dlName = `${origName}_patched.iso`;
           currentDownloadBlob = blob;
@@ -2649,16 +2452,9 @@
           return;
         }
 
-        // JSZip Fallback (GPatch v1/v2)
-        await log('Lendo patch legado...', 5);
-        let zip = await JSZip.loadAsync(patchBuf);
-        const meta = JSON.parse(await zip.file('metadata.json').async('string'));
-
-        // Liberar o buffer bruto do patch para desocupar memória imediatamente
-        patchBuf = null;
-        if (state.applyPatch) state.applyPatch.buffer = null;
-        preloadedPatchBuffer = null;
-
+        await log('Lendo patch ZIP...', 5);
+        const archive = await openPatchZip(patchFile);
+        const meta = archive.meta;
         await log('Verificando integridade da ISO (pode demorar)...', 10);
         let hash;
         try {
@@ -2676,26 +2472,27 @@
         const changedFiles = meta.changedFiles;
         await log(`${changedFiles.length} arquivo(s) para aplicar...`, 25);
 
-        // Carregar patches para RAM
+        // Extrair uma entrada por vez para um Blob.
         const patches = [];
         for (let i = 0; i < changedFiles.length; i++) {
           const fi = changedFiles[i];
           const pct = 25 + (i / changedFiles.length) * 20;
           await log(`Lendo: ${fi.path}`, pct);
-          const newData = await zip.file(`files/${fi.path}`).async('uint8array');
-          zip.remove(`files/${fi.path}`);
           const origInfo = iso.findFile ? iso.findFile(fi.path) : iso.files[fi.path];
           if (!origInfo) {
             await log(`Aviso: ${fi.path} não encontrado na ISO original`, pct, 'warn');
             continue;
           }
+          const entry = archive.entries.get('files/' + fi.path);
+          if (!entry) throw new Error('Arquivo ausente no patch: ' + fi.path);
+          const newData = await entry.getData(new zip.BlobWriter(), { checkSignature: true });
           patches.push({ origInfo, newData, path: fi.path });
         }
-        zip = null;
+        await archive.reader.close();
 
         await log('Preparando mapeamento de blocos...', 46);
-        const sameSz = patches.filter(p => p.newData.length === p.origInfo.size);
-        const diffSz = patches.filter(p => p.newData.length !== p.origInfo.size);
+        const sameSz = patches.filter(p => p.newData.size === p.origInfo.size);
+        const diffSz = patches.filter(p => p.newData.size !== p.origInfo.size);
 
         const appendedBlobs = [];
         const origSectors = Math.ceil(origFile.size / 2048);
@@ -2710,11 +2507,11 @@
 
           // Sem clonar memória: usa p.newData direto e anexa padding mínimo de alinhamento
           appendedBlobs.push(p.newData);
-          const rem = p.newData.length % 2048;
+          const rem = p.newData.size % 2048;
           if (rem > 0) {
             appendedBlobs.push(new Uint8Array(2048 - rem));
           }
-          const paddedLen = Math.ceil(p.newData.length / 2048) * 2048;
+          const paddedLen = Math.ceil(p.newData.size / 2048) * 2048;
           nextAppendLBA += paddedLen / 2048;
 
           // Atualiza entrada de diretório na memória
@@ -2723,12 +2520,12 @@
           const pos = p.origInfo.dirPos;
           if (p.origInfo.isXdvdfs) {
             view.setUint32(pos + 4, newLBA, true);
-            view.setUint32(pos + 8, p.newData.length, true);
+            view.setUint32(pos + 8, p.newData.size, true);
           } else {
             view.setUint32(pos + 2, newLBA, true);
             view.setUint32(pos + 6, newLBA, false);
-            view.setUint32(pos + 10, p.newData.length, true);
-            view.setUint32(pos + 14, p.newData.length, false);
+            view.setUint32(pos + 10, p.newData.size, true);
+            view.setUint32(pos + 14, p.newData.size, false);
           }
         }
 
@@ -2737,8 +2534,8 @@
 
         // Substituições de mesmo tamanho (arquivos contíguos completos)
         for (const p of sameSz) {
-          const numSec = Math.ceil(p.newData.length / 2048);
-          const rem = p.newData.length % 2048;
+          const numSec = Math.ceil(p.newData.size / 2048);
+          const rem = p.newData.size % 2048;
           replacements.push({
             startLba: p.origInfo.lba,
             endLba: p.origInfo.lba + numSec,
@@ -2920,9 +2717,9 @@
 
         if (mode === 'xdelta') {
           await log('Modo xdelta3 selecionado (RFC 3284 VCDIFF)...', 5);
-          const WIN_SIZE = 2 * 1024 * 1024; // 2MB por janela deslizante
+          const WIN_SIZE = 256 * 1024; // bytes por janela
           const maxSize = Math.max(origFile.size, modFile.size);
-          const totalWindows = Math.ceil(modFile.size / WIN_SIZE);
+          const totalWindows = Math.max(1, Math.ceil(modFile.size / WIN_SIZE));
 
           const winParts = [
             new Uint8Array([0xD6, 0xC3, 0xC4, 0x00, 0x00]) // Cabeçalho padrão VCDIFF
@@ -2945,7 +2742,8 @@
           }
 
           function buildVCDIFFWin(sourceOffset, sourceLen, targetLen, operations) {
-            const dataBuf = [];
+            const dataBuf = new Uint8Array(targetLen);
+            let dataLen = 0;
             const instBuf = [];
             const addrBuf = [];
 
@@ -2957,33 +2755,36 @@
               } else if (op.type === 'ADD') {
                 instBuf.push(1); // ADD
                 write7BitInt(instBuf, op.data.length);
-                for (let j = 0; j < op.data.length; j++) dataBuf.push(op.data[j]);
+                dataBuf.set(op.data, dataLen);
+                dataLen += op.data.length;
               }
             }
 
             const deltaHead = [];
             write7BitInt(deltaHead, targetLen);
             deltaHead.push(0x00);
-            write7BitInt(deltaHead, dataBuf.length);
+            write7BitInt(deltaHead, dataLen);
             write7BitInt(deltaHead, instBuf.length);
             write7BitInt(deltaHead, addrBuf.length);
 
-            const deltaEncodingLen = deltaHead.length + dataBuf.length + instBuf.length + addrBuf.length;
+            const deltaEncodingLen = deltaHead.length + dataLen + instBuf.length + addrBuf.length;
 
-            const winHead = [0x01]; // VCD_SOURCE
-            write7BitInt(winHead, sourceLen);
-            write7BitInt(winHead, sourceOffset);
+            const winHead = [sourceLen ? 0x01 : 0x00]; // VCD_SOURCE
+            if (sourceLen) {
+              write7BitInt(winHead, sourceLen);
+              write7BitInt(winHead, sourceOffset);
+            }
             write7BitInt(winHead, deltaEncodingLen);
 
-            const totalLen = winHead.length + deltaHead.length + dataBuf.length + instBuf.length + addrBuf.length;
+            const totalLen = winHead.length + deltaHead.length + dataLen + instBuf.length + addrBuf.length;
             const res = new Uint8Array(totalLen);
             let ptr = 0;
             res.set(winHead, ptr); ptr += winHead.length;
             res.set(deltaHead, ptr); ptr += deltaHead.length;
-            res.set(dataBuf, ptr); ptr += dataBuf.length;
+            res.set(dataBuf.subarray(0, dataLen), ptr); ptr += dataLen;
             res.set(instBuf, ptr); ptr += instBuf.length;
             res.set(addrBuf, ptr); ptr += addrBuf.length;
-            return res;
+            return new Blob([res]);
           }
 
           for (let w = 0; w < totalWindows; w++) {
@@ -3002,8 +2803,8 @@
 
             let isIdentical = (srcLen === wLen);
             if (isIdentical) {
-              const dv32O = new Uint32Array(oChunk);
-              const dv32M = new Uint32Array(mChunk);
+              const dv32O = new Uint32Array(oChunk, 0, Math.floor(wLen / 4));
+              const dv32M = new Uint32Array(mChunk, 0, Math.floor(wLen / 4));
               const words = dv32O.length;
               for (let k = 0; k < words; k++) {
                 if (dv32O[k] !== dv32M[k]) { isIdentical = false; break; }
@@ -3015,7 +2816,9 @@
               }
             }
 
-            if (isIdentical) {
+            if (!wLen) {
+              winParts.push(buildVCDIFFWin(0, 0, 0, []));
+            } else if (isIdentical) {
               winParts.push(buildVCDIFFWin(wStart, srcLen, wLen, [
                 { type: 'COPY', len: wLen, addr: 0 }
               ]));
@@ -3024,6 +2827,13 @@
               const ops = [];
               let i = 0;
               while (i < wLen) {
+                if (ops.length >= 4096) {
+                  for (let j = i; j < wLen; j++) {
+                    if (j >= srcLen || oU8[j] !== mU8[j]) totalDiffBytes++;
+                  }
+                  ops.push({ type: 'ADD', data: mU8.subarray(i) });
+                  break;
+                }
                 if (i < srcLen && oU8[i] === mU8[i]) {
                   const matchStart = i;
                   while (i < wLen && i < srcLen && oU8[i] === mU8[i]) i++;
@@ -3047,7 +2857,7 @@
             }
           }
 
-          if (changedWindows === 0) {
+          if (changedWindows === 0 && origFile.size === modFile.size) {
             throw new Error('Nenhuma diferença encontrada! As ISOs são idênticas.');
           }
 
@@ -3093,8 +2903,11 @@
           const modIso = await createIsoReader(modFile);
 
           const changedFiles = [];
-          const zip = new JSZip();
-          const filesFolder = zip.folder("files");
+          const writer = new zip.ZipWriter(new zip.BlobWriter('application/zip'), { useWebWorkers: false, level: 6 });
+          const addFile = (path, file) => {
+            const start = (modIso.base || 0) + file.lba * 2048;
+            return writer.add('files/' + path, new zip.BlobReader(modFile.slice(start, start + file.size)));
+          };
 
           const paths = Object.keys(modIso.files);
           if (paths.length === 0) {
@@ -3113,8 +2926,7 @@
             }
 
             if (!oFile || oFile.size !== mFile.size) {
-              const mData = await modIso.readSector(mFile.lba, Math.ceil(mFile.size / 2048));
-              filesFolder.file(path, mData.subarray(0, mFile.size));
+              await addFile(path, mFile);
               changedFiles.push({ path: path, size: mFile.size });
               continue;
             }
@@ -3134,8 +2946,7 @@
             }
 
             if (isDiff) {
-              const mData = await modIso.readSector(mFile.lba, numSec);
-              filesFolder.file(path, mData.subarray(0, mFile.size));
+              await addFile(path, mFile);
               changedFiles.push({ path: path, size: mFile.size });
             }
           }
@@ -3159,17 +2970,9 @@
             createdAt: new Date().toISOString()
           };
 
-          zip.file("metadata.json", JSON.stringify(metaObj, null, 2));
-
-          await log('Gerando arquivo .gpatch (Comprimindo zip, pode demorar)...', 70);
-
-          const finalBlob = await zip.generateAsync({
-            type: "blob",
-            compression: "DEFLATE",
-            compressionOptions: { level: 6 }
-          }, (metadata) => {
-            setProgress('createFill', 'createPct', 'createLog', 70 + metadata.percent * 0.3, `Comprimindo Zip: ${metadata.percent.toFixed(1)}%...`);
-          });
+          await writer.add('metadata.json', new zip.TextReader(JSON.stringify(metaObj)));
+          await log('Finalizando arquivo .gpatch...', 90);
+          const finalBlob = await writer.close();
 
           const patchSize = finalBlob.size;
           const dlName = `${gameName.replace(/\s+/g, '_')}_${patchName.replace(/\s+/g, '_')}${author ? '_' + author.replace(/\s+/g, '_') : ''}.gpatch`;
@@ -3189,7 +2992,7 @@
             <div class="result-info">
               <strong>${gameName}</strong> — ${patchName}<br>
               ${author ? `Criado por: ${author}<br>` : ''}
-              Formato: Arquivos Soltos (JSZip)
+              Formato: Arquivos Soltos (ZIP)
             </div>
             <button type="button" class="dl-btn dl-btn-patch" onclick="saveCurrentFile(this)">
               ⬇️ Baixar ${dlName}
@@ -3203,22 +3006,22 @@
         // Lógica do Modo Binário (v3)
         const SECTOR = 2048;
         const maxSize = Math.max(origFile.size, modFile.size);
-        const minSize = Math.min(origFile.size, modFile.size);
-        const totalSectors = Math.ceil(maxSize / SECTOR);
-        const commonSectors = Math.floor(minSize / SECTOR);
+        const targetSectors = Math.ceil(modFile.size / SECTOR);
 
         if (origFile.size !== modFile.size) {
           await log(`ISOs com tamanhos diferentes (${fmtSize(origFile.size)} vs ${fmtSize(modFile.size)}), comparando...`, 5, 'warn');
         }
 
         // Compara setor a setor E extrai runs de bytes diferentes
-        const sectorEntries = []; // [{idx, runs: [{o, l, d}]}]
+        const batches = [];
+        let changedSectors = 0;
         let totalRunBytes = 0;
         const BATCH = 512; // 1MB por lote
         const MERGE_GAP = 16;
 
-        for (let start = 0; start < commonSectors; start += BATCH) {
-          const end = Math.min(start + BATCH, commonSectors);
+        for (let start = 0; start < targetSectors; start += BATCH) {
+          const end = Math.min(start + BATCH, targetSectors);
+          const sectorEntries = [];
           const byteStart = start * SECTOR;
           const byteEnd = end * SECTOR;
 
@@ -3232,72 +3035,61 @@
 
           for (let s = 0; s < end - start; s++) {
             const off = s * SECTOR;
-            let differs = false;
-            const origDV = new DataView(origChunk, off, SECTOR);
-            const modDV = new DataView(modChunk, off, SECTOR);
-            for (let b = 0; b < SECTOR; b += 4) {
-              if (origDV.getUint32(b) !== modDV.getUint32(b)) { differs = true; break; }
+            const sectorLen = Math.min(SECTOR, modU8.length - off);
+            if (off + sectorLen > origU8.length) {
+              sectorEntries.push({ idx: start + s, runs: [{ o: 0, l: sectorLen, d: modU8.subarray(off, off + sectorLen) }] });
+              totalRunBytes += sectorLen;
+              continue;
             }
-            if (!differs) continue;
+            const origDV = new DataView(origChunk, off, sectorLen);
+            const modDV = new DataView(modChunk, off, sectorLen);
+            let b = 0;
+            while (b + 4 <= sectorLen && origDV.getUint32(b) === modDV.getUint32(b)) b += 4;
+            while (b < sectorLen && origU8[off + b] === modU8[off + b]) b++;
+            if (b === sectorLen) continue;
 
             const runs = [];
-            let i = 0;
-            while (i < SECTOR) {
-              while (i < SECTOR && origU8[off + i] === modU8[off + i]) i++;
-              if (i >= SECTOR) break;
+            let i = b;
+            while (i < sectorLen) {
+              while (i < sectorLen && origU8[off + i] === modU8[off + i]) i++;
+              if (i >= sectorLen) break;
 
               const runStart = i;
-              while (i < SECTOR && origU8[off + i] !== modU8[off + i]) i++;
+              while (i < sectorLen && origU8[off + i] !== modU8[off + i]) i++;
 
-              while (i < SECTOR) {
+              while (i < sectorLen) {
                 let gap = 0;
-                while (i + gap < SECTOR && origU8[off + i + gap] === modU8[off + i + gap]) gap++;
-                if (gap > MERGE_GAP || i + gap >= SECTOR) break;
+                while (i + gap < sectorLen && origU8[off + i + gap] === modU8[off + i + gap]) gap++;
+                if (gap > MERGE_GAP || i + gap >= sectorLen) break;
                 i += gap;
-                while (i < SECTOR && origU8[off + i] !== modU8[off + i]) i++;
+                while (i < sectorLen && origU8[off + i] !== modU8[off + i]) i++;
               }
 
               const runLen = i - runStart;
-              if (runLen > SECTOR - 32) {
+              if (runLen > sectorLen - 32) {
                 runs.length = 0;
-                runs.push({ o: 0, l: SECTOR, d: modU8.slice(off, off + SECTOR) });
-                totalRunBytes += SECTOR;
+                runs.push({ o: 0, l: sectorLen, d: modU8.subarray(off, off + sectorLen) });
                 break;
               }
-              runs.push({ o: runStart, l: runLen, d: modU8.slice(off + runStart, off + runStart + runLen) });
-              totalRunBytes += runLen;
+              runs.push({ o: runStart, l: runLen, d: modU8.subarray(off + runStart, off + runStart + runLen) });
             }
             if (runs.length > 0) {
+              for (const run of runs) totalRunBytes += run.l;
               sectorEntries.push({ idx: start + s, runs });
             }
           }
 
-          const pct = 5 + (end / totalSectors) * 50;
+          if (sectorEntries.length) {
+            batches.push(encodeSectorBatch(sectorEntries));
+            changedSectors += sectorEntries.length;
+          }
+          const pct = 5 + (end / targetSectors) * 50;
           setProgress('createFill', 'createPct', 'createLog', pct,
-            `Comparando: ${end}/${totalSectors} (${sectorEntries.length} setores, ${fmtSize(totalRunBytes)} delta)`);
+            `Comparando: ${end}/${targetSectors} (${changedSectors} setores, ${fmtSize(totalRunBytes)} delta)`);
           await sleep(0);
         }
 
-        if (modFile.size > origFile.size) {
-          for (let start = commonSectors; start < totalSectors; start += BATCH) {
-            const end = Math.min(start + BATCH, totalSectors);
-            const byteStart = start * SECTOR;
-            const byteEnd = Math.min(end * SECTOR, modFile.size);
-            const chunk = await modFile.slice(byteStart, byteEnd).arrayBuffer();
-            const modU8 = new Uint8Array(chunk);
-            for (let s = 0; s < end - start; s++) {
-              const off = s * SECTOR;
-              const len = Math.min(SECTOR, modU8.length - off);
-              sectorEntries.push({
-                idx: start + s,
-                runs: [{ o: 0, l: len, d: modU8.slice(off, off + len) }]
-              });
-              totalRunBytes += len;
-            }
-          }
-        }
-
-        if (sectorEntries.length === 0) {
+        if (changedSectors === 0 && origFile.size === modFile.size) {
           throw new Error('Nenhuma diferença encontrada! As ISOs são idênticas.');
         }
 
@@ -3312,157 +3104,27 @@
           originalHash: origHash,
           originalSize: origFile.size,
           modifiedSize: modFile.size,
-          changedSectors: sectorEntries.length,
+          changedSectors,
           totalDeltaBytes: totalRunBytes,
-          compressed: true,
+          compressed: false,
           createdAt: new Date().toISOString()
         };
-        const metaBytes = new TextEncoder().encode(JSON.stringify(metaObj));
-
-        await log(`${sectorEntries.length} setores, ${fmtSize(totalRunBytes)} de deltas — preparando...`, 56);
-
-        let rawSize = 4;
-        for (const entry of sectorEntries) {
-          rawSize += 6;
-          for (const r of entry.runs) rawSize += 4 + r.l;
-        }
-
-        await log(`Serializando e Comprimindo ${fmtSize(rawSize)} de dados brutos...`, 58);
-
-        let compressedChunks = [];
-        let totalCompLen = 0;
-        let isCompressed = true;
-
-        try {
-          const cs = new CompressionStream('deflate');
-          const writer = cs.writable.getWriter();
-          const reader = cs.readable.getReader();
-
-          const readPromise = (async () => {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              compressedChunks.push(value);
-              totalCompLen += value.length;
-            }
-          })();
-
-          const writePromise = (async () => {
-            const numSectorsBuf = new Uint8Array(4);
-            new DataView(numSectorsBuf.buffer).setUint32(0, sectorEntries.length, true);
-            await writer.write(numSectorsBuf);
-
-            let bytesWritten = 4;
-            let currentChunk = new Uint8Array(4 * 1024 * 1024);
-            let chunkOff = 0;
-
-            const flush = async () => {
-              if (chunkOff > 0) {
-                await writer.write(currentChunk.subarray(0, chunkOff));
-                currentChunk = new Uint8Array(4 * 1024 * 1024);
-                chunkOff = 0;
-              }
-            };
-
-            for (let j = 0; j < sectorEntries.length; j++) {
-              const entry = sectorEntries[j];
-              let entryRawSize = 6;
-              for (const r of entry.runs) entryRawSize += 4 + r.l;
-
-              if (chunkOff + entryRawSize > currentChunk.length) {
-                await flush();
-                if (entryRawSize > currentChunk.length) {
-                  currentChunk = new Uint8Array(entryRawSize + 4 * 1024 * 1024);
-                }
-              }
-
-              const entryDv = new DataView(currentChunk.buffer, currentChunk.byteOffset + chunkOff);
-              let wp = 0;
-              entryDv.setUint32(wp, entry.idx, true); wp += 4;
-              entryDv.setUint16(wp, entry.runs.length, true); wp += 2;
-              for (const r of entry.runs) {
-                entryDv.setUint16(wp, r.o, true); wp += 2;
-                entryDv.setUint16(wp, r.l, true); wp += 2;
-                currentChunk.set(r.d, chunkOff + wp); wp += r.l;
-              }
-              chunkOff += entryRawSize;
-              bytesWritten += entryRawSize;
-
-              if (j % 10000 === 0 && j > 0) {
-                setProgress('createFill', 'createPct', 'createLog', 58 + (bytesWritten / rawSize) * 34,
-                  `Processando: ${Math.round((bytesWritten / rawSize) * 100)}%...`);
-                await sleep(0);
-              }
-            }
-            await flush();
-            await writer.close();
-          })();
-
-          await Promise.all([writePromise, readPromise]);
-          metaObj.compressed = true;
-
-        } catch (compErr) {
-          console.warn('CompressionStream falhou, salvando raw:', compErr);
-          isCompressed = false;
-          metaObj.compressed = false;
-          compressedChunks = [];
-          totalCompLen = rawSize;
-
-          const numSectorsBuf = new Uint8Array(4);
-          new DataView(numSectorsBuf.buffer).setUint32(0, sectorEntries.length, true);
-          compressedChunks.push(numSectorsBuf);
-
-          let currentChunk = new Uint8Array(4 * 1024 * 1024);
-          let chunkOff = 0;
-          let bytesWritten = 4;
-
-          const flush = () => {
-            if (chunkOff > 0) {
-              compressedChunks.push(currentChunk.slice(0, chunkOff));
-              currentChunk = new Uint8Array(4 * 1024 * 1024);
-              chunkOff = 0;
-            }
-          };
-
-          for (let j = 0; j < sectorEntries.length; j++) {
-            const entry = sectorEntries[j];
-            let entryRawSize = 6;
-            for (const r of entry.runs) entryRawSize += 4 + r.l;
-
-            if (chunkOff + entryRawSize > currentChunk.length) {
-              flush();
-              if (entryRawSize > currentChunk.length) {
-                currentChunk = new Uint8Array(entryRawSize + 4 * 1024 * 1024);
-              }
-            }
-
-            const entryDv = new DataView(currentChunk.buffer, currentChunk.byteOffset + chunkOff);
-            let wp = 0;
-            entryDv.setUint32(wp, entry.idx, true); wp += 4;
-            entryDv.setUint16(wp, entry.runs.length, true); wp += 2;
-            for (const r of entry.runs) {
-              entryDv.setUint16(wp, r.o, true); wp += 2;
-              entryDv.setUint16(wp, r.l, true); wp += 2;
-              currentChunk.set(r.d, chunkOff + wp); wp += r.l;
-            }
-            chunkOff += entryRawSize;
-            bytesWritten += entryRawSize;
-
-            if (j % 10000 === 0 && j > 0) {
-              setProgress('createFill', 'createPct', 'createLog', 58 + (bytesWritten / rawSize) * 34,
-                `Serializando: ${Math.round((bytesWritten / rawSize) * 100)}%...`);
-              await sleep(0);
-            }
+        const countBytes = new Uint8Array(4);
+        new DataView(countBytes.buffer).setUint32(0, changedSectors, true);
+        const raw = new Blob([countBytes, ...batches]);
+        const rawSize = raw.size;
+        let payload = raw;
+        if (typeof CompressionStream === 'function' && rawSize <= 0xffffffff) {
+          await log('Comprimindo deltas em blocos...', 60);
+          try {
+            payload = await new Response(raw.stream().pipeThrough(new CompressionStream('deflate'))).blob();
+            metaObj.compressed = true;
+          } catch (err) {
+            console.warn('Compressão indisponível, usando deltas sem compressão.', err);
           }
-          flush();
         }
-
-        sectorEntries.length = 0; // free memory
-
-        const compressionRatio = isCompressed ? ((1 - totalCompLen / rawSize) * 100).toFixed(1) : 0;
-        await log(`Pronto: ${fmtSize(rawSize)} → ${fmtSize(totalCompLen)} (${compressionRatio}% redução)`, 92);
-
-        const hdrSize = 8 + metaBytes.length + 4;
+        const metaBytes = new TextEncoder().encode(JSON.stringify(metaObj));
+        const hdrSize = 8 + metaBytes.length + (metaObj.compressed ? 4 : 0);
         const hdrBuf = new ArrayBuffer(hdrSize);
         const hdrU8 = new Uint8Array(hdrBuf);
         const hdrDv = new DataView(hdrBuf);
@@ -3472,9 +3134,9 @@
         hdrU8[3] = metaObj.compressed ? 0x01 : 0x00;
         hdrDv.setUint32(4, metaBytes.length, true);
         hdrU8.set(metaBytes, 8);
-        hdrDv.setUint32(8 + metaBytes.length, rawSize, true);
+        if (metaObj.compressed) hdrDv.setUint32(8 + metaBytes.length, rawSize, true);
 
-        const finalBlob = new Blob([hdrBuf, ...compressedChunks], { type: 'application/octet-stream' });
+        const finalBlob = new Blob([hdrBuf, payload], { type: 'application/octet-stream' });
         const patchSize = finalBlob.size;
         const dlName = `${gameName.replace(/\s+/g, '_')}_${patchName.replace(/\s+/g, '_')}${author ? '_' + author.replace(/\s+/g, '_') : ''}.gpatch`;
         currentDownloadBlob = finalBlob;
@@ -3495,7 +3157,7 @@
           <div class="result-info">
             <strong>${gameName}</strong> — ${patchName}<br>
             ${author ? `Criado por: ${author}<br>` : ''}
-            Formato GPatch · Compressão DEFLATE
+            Formato GPatch · ${metaObj.compressed ? 'Compressão DEFLATE' : 'Sem compressão'}
           </div>
           <button type="button" class="dl-btn dl-btn-patch" onclick="saveCurrentFile(this)">
             ⬇️ Baixar ${dlName}
